@@ -6,14 +6,19 @@ namespace SwooleBundle\Scheduler\Tests\Unit\Swoole;
 
 use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\AbstractLogger;
 use RuntimeException;
+use stdClass;
+use Stringable;
 use Swoole\Coroutine;
 use Swoole\Timer;
 use SwooleBundle\Scheduler\Heartbeat\SchedulerHeartbeat;
 use SwooleBundle\Scheduler\Scheduler\Scheduler;
 use SwooleBundle\Scheduler\Swoole\SchedulerLoop;
 use SwooleBundle\SwooleBundle\Bridge\Symfony\Container\CoWrapper;
+use SwooleBundle\SwooleBundle\Bridge\Symfony\Container\ServicePool\ServicePool;
 use SwooleBundle\SwooleBundle\Bridge\Symfony\Container\ServicePool\ServicePoolContainer;
+use SwooleBundle\SwooleBundle\Bridge\Symfony\Container\ServicePool\ServicePoolEntry;
 
 use function Swoole\Coroutine\run;
 
@@ -77,6 +82,68 @@ final class SchedulerLoopTest extends TestCase
             Coroutine::sleep(0.02);
             $loop->stop();
         });
+    }
+
+    /**
+     * In a real app the logger and its handlers are pooled per coroutine, so a watchdog report that
+     * never releases them takes one instance out of circulation for good. Enough slow passes exhaust
+     * the pool, and the next pass that logs waits forever on the pool's mutex.
+     */
+    public function testWatchdogReportReleasesPooledServicesItTouched(): void
+    {
+        $pool = new class implements ServicePool {
+            /** @var array<int, true> */
+            public array $holders = [];
+
+            public function get(): object
+            {
+                $this->holders[Coroutine::getCid()] = true;
+
+                return new stdClass();
+            }
+
+            public function getAssigned(): ?object
+            {
+                return null;
+            }
+
+            public function releaseFromCoroutine(): void
+            {
+                unset($this->holders[Coroutine::getCid()]);
+            }
+
+            public function discardUnstableAssigned(): void {}
+
+            public function drain(): void {}
+        };
+        $logger = new class ($pool) extends AbstractLogger {
+            public int $records = 0;
+
+            public function __construct(private readonly ServicePool $handler) {}
+
+            public function log($level, Stringable|string $message, array $context = []): void
+            {
+                $this->handler->get();
+                ++$this->records;
+            }
+        };
+        $calls = 0;
+        $scheduler = $this->createStub(Scheduler::class);
+        $scheduler->method('run')->willReturnCallback(static function () use (&$calls): ?DateTimeImmutable {
+            Coroutine::sleep(++$calls === 1 ? 1.2 : 0.01);
+
+            return null;
+        });
+        $wrapper = new CoWrapper(new ServicePoolContainer([new ServicePoolEntry($pool)]));
+        $loop = new SchedulerLoop($scheduler, $wrapper, new SchedulerHeartbeat(), $logger, intervalMs: 10, watchdogTimeoutSeconds: 1);
+        run(static function () use ($loop): void {
+            $loop->start();
+            Coroutine::sleep(1.3);
+            $loop->stop();
+            Coroutine::sleep(0.03);
+        });
+        self::assertSame(1, $logger->records);
+        self::assertSame([], $pool->holders);
     }
 
     public function testFailuresDoNotAdvanceHealthExpectation(): void

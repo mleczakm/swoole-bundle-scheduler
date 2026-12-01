@@ -188,15 +188,7 @@ final class SchedulerLoop implements Configurator, EventSubscriberInterface
         }
 
         $this->timerId = Timer::after($delayMs, function (): void {
-            // In a server worker Swoole already runs timer callbacks in a coroutine; make sure
-            // of it rather than assume, since CoWrapper::defer() is fatal outside one.
-            if (Coroutine::getCid() === -1) {
-                Coroutine::create($this->tick(...));
-
-                return;
-            }
-
-            $this->tick();
+            $this->inCoroutine($this->tick(...));
         });
     }
 
@@ -237,11 +229,38 @@ final class SchedulerLoop implements Configurator, EventSubscriberInterface
 
         $this->watchdogId = Timer::after($this->watchdogTimeoutSeconds * 1000, function (): void {
             $this->watchdogId = null;
-            $this->logger->error(
-                'Scheduler tick exceeded its timeout; waiting for the active pass to finish',
-                ['timeout_seconds' => $this->watchdogTimeoutSeconds],
-            );
+            $this->inCoroutine($this->reportStall(...));
         });
+    }
+
+    private function reportStall(): void
+    {
+        // The report runs in a coroutine of its own, and the logger behind it (and its handlers) are
+        // usually pooled per coroutine. Without the release a slow pass leaves one instance of each
+        // checked out for good. Enough slow passes exhaust the pool, and the next pass that logs
+        // waits forever on the pool's mutex: the scheduler hangs, and Swoole reports it as a
+        // coroutine deadlock when the worker shuts down.
+        $this->coWrapper->defer();
+
+        $this->logger->error(
+            'Scheduler tick exceeded its timeout; waiting for the active pass to finish',
+            ['timeout_seconds' => $this->watchdogTimeoutSeconds],
+        );
+    }
+
+    /**
+     * In a server worker Swoole already runs timer callbacks in a coroutine; make sure of it rather
+     * than assume, since CoWrapper::defer() is fatal outside one.
+     */
+    private function inCoroutine(callable $callback): void
+    {
+        if (Coroutine::getCid() === -1) {
+            Coroutine::create($callback);
+
+            return;
+        }
+
+        $callback();
     }
 
     private function clearWatchdog(): void

@@ -1,3 +1,10 @@
+# 0.3.1 — 2026-12-01
+
+- Fix: the watchdog's stall report now releases the pooled services it touches (logger, handlers).
+  Each report used to keep one pooled instance checked out for good, so a run of slow passes
+  exhausted the pool. The next pass that logged then waited forever on the pool's mutex: the
+  scheduler hung, and Swoole reported it as a coroutine deadlock when the worker shut down.
+
 # 0.3.0 — 2026-11-15
 
 - Start scheduling after fork in HTTP worker #0 with adaptive one-shot timers.
